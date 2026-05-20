@@ -2,29 +2,38 @@
 =============================================================================
 Physics Immersion 2026 — Cosmic Ray Position Distribution Simulator
 =============================================================================
-Simulates muon hits inside a 5 x 5 x 25 cm³ plastic scintillator.
+Simulates muon hits inside a 5 x 5 x 25 cm³ plastic scintillator coupled
+to two position-sensitive PMTs (one on each end), each with 4 quadrants:
 
-Two modes:
-  1. Uniform   — muons arrive with no angular preference (isotropic in azimuth,
-                 flat in cos²θ; positions drawn uniformly across the face)
-  2. Non-uniform — realistic cosmic-ray muon flux:
-                   • Angular distribution ~ cos²(θ)  (Gaisser parametrisation)
-                   • Spatial beam profile ~ Gaussian (mimics a collimated source
-                     or finite-area trigger above the bar)
-                   • Energy-loss weighting along the track (Bethe-Bloch proxy)
+    Quadrant layout (face-on view of each PSPMT):
+        B | A
+        -----
+        C | D
 
-PMT response is modelled on both ends (left = z=0, right = z=25 cm):
-  • Light yield attenuates exponentially with distance from each PMT
-  • Gaussian smearing added to simulate photoelectron statistics
-  • Position reconstructed via charge-ratio:
-        z_reco = L/2 · (Q_R - Q_L) / (Q_R + Q_L) + L/2
+Light attenuation along the bar (z-axis):
+    I(z) = I₀ · exp(-z / λ)          left  PSPMT (z = 0)
+    I(z) = I₀ · exp(-(L-z) / λ)      right PSPMT (z = LZ)
+
+Each quadrant receives a fraction of that light depending on the (x,y)
+hit position relative to the quadrant centre (Gaussian light spread).
+
+4-Quadrant Anger-logic reconstruction (per PSPMT face):
+    Δx = [(A+D) − (B+C)] / (A+B+C+D)
+    Δy = [(A+B) − (C+D)] / (A+B+C+D)
+
+z reconstruction (log-ratio between left and right total signals):
+    z_reco = L/2 − (λ/2) · ln(Q_left / Q_right)
 
 Outputs
 -------
-• 1-D position distribution along z (25 cm axis)      — uniform vs non-uniform
-  • 2-D hit map in the x-y plane (5 × 5 cm² face)       — uniform vs non-uniform
-  • Reconstructed vs true position along z (non-uniform) — detector smearing
-  • PMT charge-ratio distribution
+  Plot 1 — position distributions (existing):
+    • 1D z: uniform vs non-uniform (true + reco overlay)
+    • Reco vs True scatter: uniform + non-uniform
+
+  Plot 2 — PSPMT signals & reconstruction (new):
+    • Quadrant signals A,B,C,D for left and right PSPMTs
+    • Reconstructed x, y, z vs true values
+    • 2D reconstructed (x,y) hit map on PSPMT face
 =============================================================================
 """
 
@@ -38,148 +47,207 @@ from matplotlib.colors import LinearSegmentedColormap
 # ---------------------------------------------------------------------------
 LX = 5.0    # cm  (x-width)
 LY = 5.0    # cm  (y-height)
-LZ = 25.0   # cm  (z-length, PMTs at z=0 and z=LZ)
+LZ = 25.0   # cm  (z-length, PSPMTs at z=0 and z=LZ)
 
 # ---------------------------------------------------------------------------
 # Optical / PMT parameters
 # ---------------------------------------------------------------------------
-ATTN_LENGTH  = 15.0   # cm   — bulk attenuation length in plastic scintillator
-PMT_SIGMA    = 0.05   # relative — PMT charge resolution (Gaussian smearing)
-LIGHT_YIELD  = 1000   # arbitrary photon units per muon at zero distance
+ATTN_LENGTH   = 15.0   # cm   — bulk attenuation length λ
+PMT_SIGMA     = 0.05   # relative Gaussian charge resolution per quadrant
+LIGHT_YIELD   = 5000   # photon units at zero distance (split across 4 quadrants)
+SIGMA_LIGHT   = 2.5    # cm — Gaussian spread of scintillation light on PMT face
 
 # ---------------------------------------------------------------------------
 # Simulation parameters
 # ---------------------------------------------------------------------------
-N_MUONS = 50_000      # number of simulated muon tracks
+N_MUONS  = 50_000
 RNG_SEED = 50
 
 
 # ============================================================================
-# Helper functions
+# Hit sampling
 # ============================================================================
 
-def sample_uniform_hits(n: int, rng: np.random.Generator):
+def sample_uniform_hits(n, rng):
+    """Uniform distribution across the full scintillator volume."""
+    return (rng.uniform(0, LX, n),
+            rng.uniform(0, LY, n),
+            rng.uniform(0, LZ, n))
+
+
+def sample_nonuniform_hits(n, rng):
     """
-    Uniform distribution: muons distributed evenly over the top face (x, y)
-    and hit positions along z drawn uniformly — equivalent to isotropic
-    illumination with no preferred direction.
-    """
-    x = rng.uniform(0, LX, n)
-    y = rng.uniform(0, LY, n)
-    z = rng.uniform(0, LZ, n)
-    return x, y, z
-
-
-def sample_nonuniform_hits(n: int, rng: np.random.Generator):
-    """
-    Non-uniform (realistic) distribution.
-
-    Angular model
-    -------------
-    Cosmic-ray muons at sea level follow  dN/dΩ ∝ cos²(θ)  where θ is the
-    zenith angle.  We sample θ via inverse-CDF of the cos²(θ) sinθ dθ kernel
-    (acceptance-rejection is used for simplicity).
-
-    Spatial model
-    -------------
-    Entry point on the top face (y = LY) is drawn from a 2-D Gaussian centred
-    on the middle of the face — mimicking a finite-area muon telescope above
-    the bar.  σ = 1.5 cm.
-
-    Track intersection
-    ------------------
-    Given an entry point and angles (θ, φ), we propagate the straight track
-    and find where it exits the scintillator volume.  The 'hit' position along
-    z is taken as the midpoint of the in-volume track segment (centre-of-energy
-    approximation for a minimum-ionising particle).
+    Realistic cosmic-ray muon distribution.
+    Angular: dN/dΩ ∝ cos²θ  (acceptance-rejection).
+    Spatial: Gaussian beam profile σ=1.5 cm on top face.
+    Hit position: midpoint of in-volume track segment.
     """
     x_hits, y_hits, z_hits = [], [], []
-    SIGMA_BEAM = 1.5   # cm, Gaussian beam width on top face
+    SIGMA_BEAM = 1.5
+    generated  = 0
 
-    generated = 0
     while generated < n:
-        batch = min(10 * n, 500_000)   # over-generate to account for misses
-
-        # --- zenith angle via acceptance-rejection for cos²θ sinθ ---
+        batch     = min(10 * n, 500_000)
         theta_try = rng.uniform(0, np.pi / 2, batch)
-        accept_prob = np.cos(theta_try) ** 2
-        keep = rng.uniform(0, 1, batch) < accept_prob
-        theta = theta_try[keep]
+        keep      = rng.uniform(0, 1, batch) < np.cos(theta_try) ** 2
+        theta     = theta_try[keep]
+        phi       = rng.uniform(0, 2 * np.pi, len(theta))
 
-        # --- azimuth uniform in [0, 2π] ---
-        phi = rng.uniform(0, 2 * np.pi, len(theta))
-
-        # --- entry point on top face (y = LY) with Gaussian profile ---
         x0 = rng.normal(LX / 2, SIGMA_BEAM, len(theta))
         y0 = np.full(len(theta), LY)
         z0 = rng.normal(LZ / 2, SIGMA_BEAM, len(theta))
 
-        # --- direction cosines (muon travels downward: dy < 0) ---
-        dx = np.sin(theta) * np.cos(phi)
-        dy = -np.cos(theta)                 # downward
-        dz = np.sin(theta) * np.sin(phi)
+        dx =  np.sin(theta) * np.cos(phi)
+        dy = -np.cos(theta)
+        dz =  np.sin(theta) * np.sin(phi)
 
-        # --- find t_entry and t_exit for the box [0,LX]×[0,LY]×[0,LZ] ---
-        # Parametric ray: P(t) = (x0,y0,z0) + t*(dx,dy,dz)
         t_min = np.full(len(theta), -1e9)
         t_max = np.full(len(theta),  1e9)
-
-        for pos0, d, lo, hi in [(x0, dx, 0, LX), (y0, dy, 0, LY), (z0, dz, 0, LZ)]:
+        for pos0, d, lo, hi in [(x0, dx, 0, LX),
+                                  (y0, dy, 0, LY),
+                                  (z0, dz, 0, LZ)]:
             with np.errstate(divide='ignore', invalid='ignore'):
                 t1 = np.where(np.abs(d) > 1e-12, (lo - pos0) / d,  1e9)
                 t2 = np.where(np.abs(d) > 1e-12, (hi - pos0) / d, -1e9)
-            t_lo = np.minimum(t1, t2)
-            t_hi = np.maximum(t1, t2)
-            t_min = np.maximum(t_min, t_lo)
-            t_max = np.minimum(t_max, t_hi)
+            t_min = np.maximum(t_min, np.minimum(t1, t2))
+            t_max = np.minimum(t_max, np.maximum(t1, t2))
 
-        # keep only tracks that actually pass through the volume
         valid = t_max > t_min + 1e-6
         t_mid = 0.5 * (t_min[valid] + t_max[valid])
+        x_hits.append(x0[valid] + t_mid * dx[valid])
+        y_hits.append(y0[valid] + t_mid * dy[valid])
+        z_hits.append(z0[valid] + t_mid * dz[valid])
+        generated += valid.sum()
 
-        x_hit = x0[valid] + t_mid * dx[valid]
-        y_hit = y0[valid] + t_mid * dy[valid]
-        z_hit = z0[valid] + t_mid * dz[valid]
-
-        x_hits.append(x_hit)
-        y_hits.append(y_hit)
-        z_hits.append(z_hit)
-
-        generated += len(x_hit)
-        if generated >= n:
-            break
-
-    x_all = np.concatenate(x_hits)[:n]
-    y_all = np.concatenate(y_hits)[:n]
-    z_all = np.concatenate(z_hits)[:n]
-    return x_all, y_all, z_all
+    return (np.concatenate(x_hits)[:n],
+            np.concatenate(y_hits)[:n],
+            np.concatenate(z_hits)[:n])
 
 
-def pmt_response(z_true: np.ndarray, rng: np.random.Generator):
+# ============================================================================
+# Light attenuation model
+# ============================================================================
+
+def attenuated_light(z, side='left'):
     """
-    Simulate PMT charge signals on both ends.
+    Compute total light reaching one PSPMT face after attenuation.
 
-    Q_L  ∝  exp(-z / λ)           (left PMT at z = 0)
-    Q_R  ∝  exp(-(LZ-z) / λ)      (right PMT at z = LZ)
-
-    Gaussian smearing added to each to model photoelectron noise.
-
-    Returns
-    -------
-    Q_L, Q_R  : charge arrays (arbitrary units)
-    z_reco    : reconstructed z position from charge ratio
+    I(z) = I₀ · exp(-z / λ)          for left  PSPMT (z=0)
+    I(z) = I₀ · exp(-(LZ-z) / λ)     for right PSPMT (z=LZ)
     """
-    Q_L_true = LIGHT_YIELD * np.exp(-z_true / ATTN_LENGTH)
-    Q_R_true = LIGHT_YIELD * np.exp(-(LZ - z_true) / ATTN_LENGTH)
+    if side == 'left':
+        return LIGHT_YIELD * np.exp(-z / ATTN_LENGTH)
+    else:
+        return LIGHT_YIELD * np.exp(-(LZ - z) / ATTN_LENGTH)
 
-    Q_L = Q_L_true * rng.normal(1, PMT_SIGMA, len(z_true))
-    Q_R = Q_R_true * rng.normal(1, PMT_SIGMA, len(z_true))
 
-    # Charge-ratio position reconstruction
-    eps = 1e-9
+# ============================================================================
+# 4-Quadrant PSPMT signal generation
+# ============================================================================
 
-    z_reco = (LZ/2 - (ATTN_LENGTH/2.0) * np.log((Q_L + eps)/(Q_R + eps)))
-    return Q_L, Q_R, z_reco
+def quadrant_fractions(x, y):
+    """
+    Compute the fraction of light collected by each quadrant A,B,C,D
+    based on a 2D Gaussian light spot centred at (x, y) on the PSPMT face.
+
+    Quadrant layout (face-on):
+        B (x<cx, y>cy) | A (x>cx, y>cy)
+        ----------------+----------------
+        C (x<cx, y<cy) | D (x>cx, y<cy)
+
+    cx, cy = LX/2, LY/2  (centre of PSPMT face)
+
+    Each quadrant fraction = integral of Gaussian over its half-plane,
+    approximated via erf().
+    """
+    from scipy.special import erf
+
+    cx, cy = LX / 2, LY / 2
+    s      = SIGMA_LIGHT * np.sqrt(2)
+
+    # Fraction to the right (x > cx) and left (x < cx)
+    fx_right = 0.5 * (1 + erf((x - cx) / s))
+    fx_left  = 1.0 - fx_right
+
+    # Fraction above (y > cy) and below (y < cy)
+    fy_top   = 0.5 * (1 + erf((y - cy) / s))
+    fy_bot   = 1.0 - fy_top
+
+    fA = fx_right * fy_top    # top-right
+    fB = fx_left  * fy_top    # top-left
+    fC = fx_left  * fy_bot    # bottom-left
+    fD = fx_right * fy_bot    # bottom-right
+
+    return fA, fB, fC, fD
+
+
+def pspmt_signals(x, y, z, rng):
+    """
+    Generate the 8 quadrant signals (4 per PSPMT end) and reconstruct
+    (x_reco, y_reco, z_reco) using the Anger-logic formula.
+
+    Attenuation
+    -----------
+    I_left (z) = I₀ · exp(-z / λ)
+    I_right(z) = I₀ · exp(-(LZ-z) / λ)
+
+    Quadrant signals (per end)
+    --------------------------
+    Q_A = I_total · fA + noise,  etc.
+
+    Anger-logic reconstruction (applied to each end, then averaged for x,y)
+    ------------------------------------------------------------------------
+    Δx = [(A+D) − (B+C)] / (A+B+C+D)   → x_reco = cx + Δx · (LX/2)
+    Δy = [(A+B) − (C+D)] / (A+B+C+D)   → y_reco = cy + Δy · (LY/2)
+
+    z reconstruction (log-ratio of totals)
+    ---------------------------------------
+    z_reco = LZ/2 − (λ/2) · ln(Q_left_total / Q_right_total)
+    """
+    fA, fB, fC, fD = quadrant_fractions(x, y)
+
+    I_L = attenuated_light(z, 'left')
+    I_R = attenuated_light(z, 'right')
+
+    def noisy(I, f):
+        raw = I * f
+        return np.maximum(raw * rng.normal(1, PMT_SIGMA, len(raw)), 1e-9)
+
+    # Left PSPMT quadrant signals
+    LA = noisy(I_L, fA)
+    LB = noisy(I_L, fB)
+    LC = noisy(I_L, fC)
+    LD = noisy(I_L, fD)
+
+    # Right PSPMT quadrant signals
+    RA = noisy(I_R, fA)
+    RB = noisy(I_R, fB)
+    RC = noisy(I_R, fC)
+    RD = noisy(I_R, fD)
+
+    # Totals per end
+    Q_L = LA + LB + LC + LD
+    Q_R = RA + RB + RC + RD
+
+    # --- x, y reconstruction (average of left and right Anger logic) ---
+    cx, cy = LX / 2, LY / 2
+
+    dx_L = ((LA + LD) - (LB + LC)) / Q_L
+    dy_L = ((LA + LB) - (LC + LD)) / Q_L
+    dx_R = ((RA + RD) - (RB + RC)) / Q_R
+    dy_R = ((RA + RB) - (RC + RD)) / Q_R
+
+    x_reco = cx + 0.5 * (dx_L + dx_R) * (LX / 2)
+    y_reco = cy + 0.5 * (dy_L + dy_R) * (LY / 2)
+
+    # --- z reconstruction (log-ratio) ---
+    eps    = 1e-9
+    z_reco = LZ / 2 - (ATTN_LENGTH / 2.0) * np.log((Q_L + eps) / (Q_R + eps))
+
+    signals = dict(LA=LA, LB=LB, LC=LC, LD=LD,
+                   RA=RA, RB=RB, RC=RC, RD=RD)
+
+    return signals, x_reco, y_reco, z_reco
 
 
 # ============================================================================
@@ -187,7 +255,7 @@ def pmt_response(z_true: np.ndarray, rng: np.random.Generator):
 # ============================================================================
 
 def run_simulation():
-    rng = np.random.default_rng()
+    rng = np.random.default_rng(RNG_SEED)
 
     print("Simulating uniform distribution ...")
     xu, yu, zu = sample_uniform_hits(N_MUONS, rng)
@@ -195,28 +263,31 @@ def run_simulation():
     print("Simulating non-uniform (realistic) distribution ...")
     xn, yn, zn = sample_nonuniform_hits(N_MUONS, rng)
 
-    print("Computing PMT response ...")
-    QL_u, QR_u, zreco_u = pmt_response(zu, rng)
-    QL_n, QR_n, zreco_n = pmt_response(zn, rng)
+    print("Computing 4-quadrant PSPMT signals ...")
+    sig_u, xr_u, yr_u, zr_u = pspmt_signals(xu, yu, zu, rng)
+    sig_n, xr_n, yr_n, zr_n = pspmt_signals(xn, yn, zn, rng)
 
-    return (xu, yu, zu, QL_u, QR_u, zreco_u,
-            xn, yn, zn, QL_n, QR_n, zreco_n)
+    return dict(
+        xu=xu, yu=yu, zu=zu, xr_u=xr_u, yr_u=yr_u, zr_u=zr_u, sig_u=sig_u,
+        xn=xn, yn=yn, zn=zn, xr_n=xr_n, yr_n=yr_n, zr_n=zr_n, sig_n=sig_n,
+    )
 
 
 # ============================================================================
-# Plotting
+# Plotting helpers
 # ============================================================================
 
 PALETTE = {
-    "bg":       "#0d1117",
-    "panel":    "#161b22",
-    "uniform":  "#58a6ff",
-    "nonunif":  "#f78166",
-    "reco":     "#3fb950",
-    "grid":     "#21262d",
-    "text":     "#e6edf3",
-    "subtext":  "#8b949e",
+    "bg":      "#0d1117",
+    "panel":   "#161b22",
+    "uniform": "#58a6ff",
+    "nonunif": "#f78166",
+    "green":   "#3fb950",
+    "grid":    "#21262d",
+    "text":    "#e6edf3",
+    "subtext": "#8b949e",
 }
+QUAD_COLORS = {"A": "#f0c040", "B": "#58a6ff", "C": "#f78166", "D": "#3fb950"}
 
 def style_ax(ax):
     ax.set_facecolor(PALETTE["panel"])
@@ -229,106 +300,180 @@ def style_ax(ax):
     ax.grid(color=PALETTE["grid"], linewidth=0.5, linestyle="--", alpha=0.7)
 
 
-def make_plots(data):
-    (xu, yu, zu, QL_u, QR_u, zreco_u, xn, yn, zn, QL_n, QR_n, zreco_n) = data
+# ============================================================================
+# Plot 1 — Position distributions
+# ============================================================================
 
-    fig = plt.figure(figsize=(18, 14), facecolor=PALETTE["bg"])
+def plot_distributions(d):
+    fig = plt.figure(figsize=(16, 10), facecolor=PALETTE["bg"])
     fig.suptitle(
         "Physics Immersion 2026 — Cosmic Ray Position Distributions\n"
         "5 × 5 × 25 cm³ Plastic Scintillator",
-        color=PALETTE["text"], fontsize=15, fontweight="bold", y=0.98
-    )
+        color=PALETTE["text"], fontsize=15, fontweight="bold", y=0.98)
 
-    gs = gridspec.GridSpec(3, 4, figure=fig, 
-        hspace=0.45, wspace=0.38,
-        left=0.06, right=0.97,
-        top=0.93, bottom=0.06)
+    gs = gridspec.GridSpec(2, 2, figure=fig,
+                           hspace=0.42, wspace=0.32,
+                           left=0.07, right=0.97, top=0.91, bottom=0.08)
+    z_edges = np.linspace(0, LZ, 51)
 
-    bins_z  = 50
-    bins_xy = 40
-    z_edges = np.linspace(0, LZ, bins_z + 1)
-
-    # ------------------------------------------------------------------
-    # Row 0 — 1D z distributions
-    # ------------------------------------------------------------------
-    ax0 = fig.add_subplot(gs[0, :2])
-    ax0.hist(zu, bins=z_edges, color=PALETTE["uniform"], alpha=0.85, label="Uniform (true)", histtype="stepfilled")
-    ax0.hist(zreco_u, bins=z_edges, color="white", alpha=0.5, label="Uniform (reco)", histtype="step", linewidth=1.5)
-    ax0.set_xlabel("z position along bar (cm)")
-    ax0.set_ylabel("Counts")
-    ax0.set_title("1D — Uniform Distribution")
-    ax0.legend(fontsize=8, facecolor=PALETTE["panel"], labelcolor=PALETTE["text"], edgecolor=PALETTE["grid"])
+    # 1D z — uniform
+    ax0 = fig.add_subplot(gs[0, 0])
+    ax0.hist(d['zu'],   bins=z_edges, color=PALETTE["uniform"], alpha=0.85,
+             label="True", histtype="stepfilled")
+    ax0.hist(d['zr_u'], bins=z_edges, color="white", alpha=0.55,
+             label="Reco", histtype="step", linewidth=1.5)
+    ax0.set(xlabel="z along bar (cm)", ylabel="Counts",
+            title="1D — Uniform distribution")
+    ax0.legend(fontsize=8, facecolor=PALETTE["panel"],
+               labelcolor=PALETTE["text"], edgecolor=PALETTE["grid"])
     style_ax(ax0)
 
-    ax1 = fig.add_subplot(gs[0, 2:])
-    ax1.hist(zn, bins=z_edges, color=PALETTE["nonunif"], alpha=0.85, label="Non-uniform (true)", histtype="stepfilled")
-    ax1.hist(zreco_n, bins=z_edges, color="white", alpha=0.5, label="Non-uniform (reco)", histtype="step", linewidth=1.5)
-    ax1.set_xlabel("z position along bar (cm)")
-    ax1.set_ylabel("Counts")
-    ax1.set_title("1D — Non-Uniform (Realistic cos²θ + Gaussian Beam)")
-    ax1.legend(fontsize=8, facecolor=PALETTE["panel"], labelcolor=PALETTE["text"], edgecolor=PALETTE["grid"])
+    # 1D z — non-uniform
+    ax1 = fig.add_subplot(gs[0, 1])
+    ax1.hist(d['zn'],   bins=z_edges, color=PALETTE["nonunif"], alpha=0.85,
+             label="True", histtype="stepfilled")
+    ax1.hist(d['zr_n'], bins=z_edges, color="white", alpha=0.55,
+             label="Reco", histtype="step", linewidth=1.5)
+    ax1.set(xlabel="z along bar (cm)", ylabel="Counts",
+            title="1D — Non-uniform (cos²θ + Gaussian beam)")
+    ax1.legend(fontsize=8, facecolor=PALETTE["panel"],
+               labelcolor=PALETTE["text"], edgecolor=PALETTE["grid"])
     style_ax(ax1)
 
-    # ------------------------------------------------------------------
-    # Row 1 — 2D x-y hit maps
-    # ------------------------------------------------------------------
-    cmap_u = LinearSegmentedColormap.from_list(
-        "unif_cmap", ["#0d1117", PALETTE["uniform"]])
-    cmap_n = LinearSegmentedColormap.from_list(
-        "nonunif_cmap", ["#0d1117", PALETTE["nonunif"]])
-
-    xy_edges = [np.linspace(0, LX, bins_xy + 1),
-                np.linspace(0, LY, bins_xy + 1)]
-
-    ax2 = fig.add_subplot(gs[1, :2])
-    H_u, xe, ye = np.histogram2d(xu, yu, bins=xy_edges)
-    im2 = ax2.pcolormesh(xe, ye, H_u.T, cmap=cmap_u, shading="auto")
-    cb2 = fig.colorbar(im2, ax=ax2, label="Counts")
-    cb2.ax.yaxis.label.set_color(PALETTE["text"])
-    ax2.set_xlabel("x position (cm)")
-    ax2.set_ylabel("y position (cm)")
-    ax2.set_title("2D Hit Map — Uniform")
-    ax2.set_aspect("equal")
+    # Reco vs True — uniform
+    ax2 = fig.add_subplot(gs[1, 0])
+    ax2.scatter(d['zu'][:3000], d['zr_u'][:3000],
+                s=2, alpha=0.3, color=PALETTE["uniform"], rasterized=True)
+    ax2.plot([0, LZ], [0, LZ], color="white", lw=1.5, linestyle="--", label="Ideal")
+    ax2.set(xlabel="True z (cm)", ylabel="Reconstructed z (cm)",
+            title="Reco vs True — Uniform")
+    ax2.legend(fontsize=8, facecolor=PALETTE["panel"],
+               labelcolor=PALETTE["text"], edgecolor=PALETTE["grid"])
     style_ax(ax2)
 
-    ax3 = fig.add_subplot(gs[1, 2:])
-    H_n, xe, ye = np.histogram2d(xn, yn, bins=xy_edges)
-    im3 = ax3.pcolormesh(xe, ye, H_n.T, cmap=cmap_n, shading="auto")
-    cb3 = fig.colorbar(im3, ax=ax3, label="Counts")
-    cb3.ax.yaxis.label.set_color(PALETTE["text"])
-    ax3.set_xlabel("x position (cm)")
-    ax3.set_ylabel("y position (cm)")
-    ax3.set_title("2D Hit Map — Non-Uniform (Gaussian Beam Profile)")
-    ax3.set_aspect("equal")
+    # Reco vs True — non-uniform
+    ax3 = fig.add_subplot(gs[1, 1])
+    ax3.scatter(d['zn'][:3000], d['zr_n'][:3000],
+                s=2, alpha=0.3, color=PALETTE["nonunif"], rasterized=True)
+    ax3.plot([0, LZ], [0, LZ], color="white", lw=1.5, linestyle="--", label="Ideal")
+    ax3.set(xlabel="True z (cm)", ylabel="Reconstructed z (cm)",
+            title="Reco vs True — Non-uniform")
+    ax3.legend(fontsize=8, facecolor=PALETTE["panel"],
+               labelcolor=PALETTE["text"], edgecolor=PALETTE["grid"])
     style_ax(ax3)
 
-    # ------------------------------------------------------------------
-    # Row 2 — Reco vs True & Charge ratio
-    # ------------------------------------------------------------------
-    ax4 = fig.add_subplot(gs[2, :2])
-    ax4.scatter(zn[:3000], zreco_n[:3000], s=2, alpha=0.3, color=PALETTE["nonunif"], rasterized=True)
-    ax4.plot([0, LZ], [0, LZ], color="white", lw=1.5, linestyle="--", label="Ideal (true = reco)")
-    ax4.set_xlabel("True z (cm)")
-    ax4.set_ylabel("Reconstructed z (cm)")
-    ax4.set_title("Reco vs True Position (Non-Uniform)")
-    ax4.legend(fontsize=8, facecolor=PALETTE["panel"], labelcolor=PALETTE["text"], edgecolor=PALETTE["grid"])
-    style_ax(ax4)
+    plt.savefig("plot1_distributions.png", dpi=150,
+                bbox_inches="tight", facecolor=PALETTE["bg"])
+    print("Saved → plot1_distributions.png")
 
-    ax5 = fig.add_subplot(gs[2, 2:])
-    ratio_u = (QR_u - QL_u) / (QR_u + QL_u)
-    ratio_n = (QR_n - QL_n) / (QR_n + QL_n)
-    ax5.hist(ratio_u, bins=60, color=PALETTE["uniform"], alpha=0.7, label="Uniform", histtype="stepfilled", density=True)
-    ax5.hist(ratio_n, bins=60, color=PALETTE["nonunif"], alpha=0.7, label="Non-uniform", histtype="stepfilled", density=True)
-    ax5.set_xlabel("Charge Ratio  (Q_R − Q_L) / (Q_R + Q_L)")
-    ax5.set_ylabel("Normalised Counts")
-    ax5.set_title("PMT Charge Ratio Distribution")
-    ax5.legend(fontsize=8, facecolor=PALETTE["panel"], labelcolor=PALETTE["text"], edgecolor=PALETTE["grid"])
-    style_ax(ax5)
 
-    out_path = "scintillator_simulation_results.png"
-    plt.savefig(out_path, dpi=150, bbox_inches="tight", facecolor=PALETTE["bg"])
-    print(f"\nPlot saved → {out_path}")
-    plt.show()
+# ============================================================================
+# Plot 2 — PSPMT signals & x,y,z reconstruction
+# ============================================================================
+
+def plot_pspmt(d, mode='nonunif'):
+    """
+    mode: 'uniform' or 'nonunif'
+    Shows quadrant signals + x,y,z reconstruction for chosen distribution.
+    """
+    label  = "Non-uniform" if mode == 'nonunif' else "Uniform"
+    color  = PALETTE["nonunif"] if mode == 'nonunif' else PALETTE["uniform"]
+    sig    = d['sig_n']   if mode == 'nonunif' else d['sig_u']
+    x_true = d['xn']      if mode == 'nonunif' else d['xu']
+    y_true = d['yn']      if mode == 'nonunif' else d['yu']
+    z_true = d['zn']      if mode == 'nonunif' else d['zu']
+    x_reco = d['xr_n']    if mode == 'nonunif' else d['xr_u']
+    y_reco = d['yr_n']    if mode == 'nonunif' else d['yr_u']
+    z_reco = d['zr_n']    if mode == 'nonunif' else d['zr_u']
+
+    fig = plt.figure(figsize=(20, 14), facecolor=PALETTE["bg"])
+    fig.suptitle(
+        f"Physics Immersion 2026 — 4-Quadrant PSPMT Signals & Reconstruction  [{label}]\n"
+        f"Quadrant layout (face-on):  B|A / C|D     "
+        f"Δx=[(A+D)−(B+C)]/Σ   Δy=[(A+B)−(C+D)]/Σ   "
+        f"z = L/2 − (λ/2)·ln(Q_L/Q_R)",
+        color=PALETTE["text"], fontsize=12, fontweight="bold", y=0.99)
+
+    gs = gridspec.GridSpec(3, 4, figure=fig,
+                           hspace=0.50, wspace=0.38,
+                           left=0.06, right=0.97, top=0.93, bottom=0.06)
+
+    q_edges = np.linspace(0, LIGHT_YIELD * 0.8, 60)
+
+    # ---- Row 0: Left PSPMT quadrant signals ----
+    for i, q in enumerate(['LA', 'LB', 'LC', 'LD']):
+        label_q = q[1]
+        ax = fig.add_subplot(gs[0, i])
+        ax.hist(sig[q], bins=q_edges, color=QUAD_COLORS[label_q],
+                alpha=0.85, histtype="stepfilled")
+        ax.set(xlabel="Signal (a.u.)", ylabel="Counts",
+               title=f"Left PSPMT — Quadrant {label_q}")
+        style_ax(ax)
+
+    # ---- Row 1: Right PSPMT quadrant signals ----
+    for i, q in enumerate(['RA', 'RB', 'RC', 'RD']):
+        label_q = q[1]
+        ax = fig.add_subplot(gs[1, i])
+        ax.hist(sig[q], bins=q_edges, color=QUAD_COLORS[label_q],
+                alpha=0.85, histtype="stepfilled")
+        ax.set(xlabel="Signal (a.u.)", ylabel="Counts",
+               title=f"Right PSPMT — Quadrant {label_q}")
+        style_ax(ax)
+
+    # ---- Row 2: x reco vs true ----
+    ax_x = fig.add_subplot(gs[2, 0])
+    ax_x.scatter(x_true[:3000], x_reco[:3000],
+                 s=2, alpha=0.3, color=PALETTE["green"], rasterized=True)
+    ax_x.plot([0, LX], [0, LX], color="white", lw=1.5, linestyle="--", label="Ideal")
+    ax_x.set(xlabel="True x (cm)", ylabel="Reco x (cm)", title="x reconstruction")
+    ax_x.legend(fontsize=8, facecolor=PALETTE["panel"],
+                labelcolor=PALETTE["text"], edgecolor=PALETTE["grid"])
+    style_ax(ax_x)
+
+    # ---- Row 2: y reco vs true ----
+    ax_y = fig.add_subplot(gs[2, 1])
+    ax_y.scatter(y_true[:3000], y_reco[:3000],
+                 s=2, alpha=0.3, color=PALETTE["green"], rasterized=True)
+    ax_y.plot([0, LY], [0, LY], color="white", lw=1.5, linestyle="--", label="Ideal")
+    ax_y.set(xlabel="True y (cm)", ylabel="Reco y (cm)", title="y reconstruction")
+    ax_y.legend(fontsize=8, facecolor=PALETTE["panel"],
+                labelcolor=PALETTE["text"], edgecolor=PALETTE["grid"])
+    style_ax(ax_y)
+
+    # ---- Row 2: z reco vs true ----
+    ax_z = fig.add_subplot(gs[2, 2])
+    ax_z.scatter(z_true[:3000], z_reco[:3000],
+                 s=2, alpha=0.3, color=color, rasterized=True)
+    ax_z.plot([0, LZ], [0, LZ], color="white", lw=1.5, linestyle="--", label="Ideal")
+    ax_z.set(xlabel="True z (cm)", ylabel="Reco z (cm)", title="z reconstruction")
+    ax_z.legend(fontsize=8, facecolor=PALETTE["panel"],
+                labelcolor=PALETTE["text"], edgecolor=PALETTE["grid"])
+    style_ax(ax_z)
+
+    # ---- Row 2: 2D reco (x,y) hit map ----
+    ax_xy = fig.add_subplot(gs[2, 3])
+    cmap   = LinearSegmentedColormap.from_list("xy_cmap", ["#0d1117", color])
+    xy_edges = [np.linspace(0, LX, 41), np.linspace(0, LY, 41)]
+    H, xe, ye = np.histogram2d(x_reco, y_reco, bins=xy_edges)
+    im = ax_xy.pcolormesh(xe, ye, H.T, cmap=cmap, shading="auto")
+    cb = fig.colorbar(im, ax=ax_xy, label="Counts")
+    cb.ax.yaxis.label.set_color(PALETTE["text"])
+    ax_xy.set(xlabel="Reco x (cm)", ylabel="Reco y (cm)",
+              title="2D hit map — reco (x, y)")
+    ax_xy.set_aspect("equal")
+
+    # Draw quadrant dividers on hit map
+    ax_xy.axvline(LX / 2, color="white", lw=0.8, linestyle="--", alpha=0.6)
+    ax_xy.axhline(LY / 2, color="white", lw=0.8, linestyle="--", alpha=0.6)
+    for label_q, px, py in [("A", 3.8, 3.8), ("B", 1.2, 3.8),
+                              ("C", 1.2, 1.2), ("D", 3.8, 1.2)]:
+        ax_xy.text(px, py, label_q, color="white", fontsize=11,
+                   fontweight="bold", ha="center", va="center", alpha=0.8)
+    style_ax(ax_xy)
+
+    fname = f"plot2_pspmt_{mode}.png"
+    plt.savefig(fname, dpi=150, bbox_inches="tight", facecolor=PALETTE["bg"])
+    print(f"Saved → {fname}")
 
 
 # ============================================================================
@@ -337,5 +482,7 @@ def make_plots(data):
 
 if __name__ == "__main__":
     data = run_simulation()
-    make_plots(data)
+    plot_distributions(data)
+    plot_pspmt(data, mode='uniform')
+    plot_pspmt(data, mode='nonunif')
     print("\nDone.")
