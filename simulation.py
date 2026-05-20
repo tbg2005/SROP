@@ -70,9 +70,9 @@ RNG_SEED = 50
 
 def sample_uniform_hits(n, rng):
     """Uniform distribution across the full scintillator volume."""
-    return (rng.uniform(0, LX, n),
-            rng.uniform(0, LY, n),
-            rng.uniform(0, LZ, n))
+    return (rng.uniform(-LX/2, LX/2, n),
+            rng.uniform(-LY/2, LY/2, n),
+            rng.uniform(-LZ/2, LZ/2, n))
 
 
 def sample_nonuniform_hits(n, rng):
@@ -129,16 +129,10 @@ def sample_nonuniform_hits(n, rng):
 # ============================================================================
 
 def attenuated_light(z, side='left'):
-    """
-    Compute total light reaching one PSPMT face after attenuation.
-
-    I(z) = I₀ · exp(-z / λ)          for left  PSPMT (z=0)
-    I(z) = I₀ · exp(-(LZ-z) / λ)     for right PSPMT (z=LZ)
-    """
     if side == 'left':
-        return LIGHT_YIELD * np.exp(-z / ATTN_LENGTH)
+        return LIGHT_YIELD * np.exp(-(z + LZ/2) / ATTN_LENGTH)
     else:
-        return LIGHT_YIELD * np.exp(-(LZ - z) / ATTN_LENGTH)
+        return LIGHT_YIELD * np.exp(-((LZ/2) - z) / ATTN_LENGTH)
 
 
 # ============================================================================
@@ -162,7 +156,7 @@ def quadrant_fractions(x, y):
     """
     from scipy.special import erf
 
-    cx, cy = LX / 2, LY / 2
+    cx, cy = 0, 0
     s      = SIGMA_LIGHT * np.sqrt(2)
 
     # Fraction to the right (x > cx) and left (x < cx)
@@ -298,6 +292,12 @@ def style_ax(ax):
     ax.yaxis.label.set_color(PALETTE["text"])
     ax.title.set_color(PALETTE["text"])
     ax.grid(color=PALETTE["grid"], linewidth=0.5, linestyle="--", alpha=0.7)
+    
+def center_axes(ax, xlim, ylim):
+    ax.set_xlim(-xlim, xlim)
+    ax.set_ylim(-ylim, ylim)
+    ax.axhline(0, color="white", lw=1, alpha=0.4)
+    ax.axvline(0, color="white", lw=1, alpha=0.4)
 
 
 # ============================================================================
@@ -314,7 +314,7 @@ def plot_distributions(d):
     gs = gridspec.GridSpec(2, 2, figure=fig,
                            hspace=0.42, wspace=0.32,
                            left=0.07, right=0.97, top=0.91, bottom=0.08)
-    z_edges = np.linspace(0, LZ, 51)
+    z_edges = np.linspace(-LZ/2, LZ/2, 51)
 
     # 1D z — uniform
     ax0 = fig.add_subplot(gs[0, 0])
@@ -322,7 +322,7 @@ def plot_distributions(d):
              label="True", histtype="stepfilled")
     ax0.hist(d['zr_u'], bins=z_edges, color="white", alpha=0.55,
              label="Reco", histtype="step", linewidth=1.5)
-    ax0.set(xlabel="z along bar (cm)", ylabel="Counts",
+    ax0.set(xlabel="z (cm, centered at 0)", ylabel="Counts",
             title="1D — Uniform distribution")
     ax0.legend(fontsize=8, facecolor=PALETTE["panel"],
                labelcolor=PALETTE["text"], edgecolor=PALETTE["grid"])
@@ -342,9 +342,9 @@ def plot_distributions(d):
 
     # Reco vs True — uniform
     ax2 = fig.add_subplot(gs[1, 0])
-    ax2.scatter(d['zu'][:3000], d['zr_u'][:3000],
-                s=2, alpha=0.3, color=PALETTE["uniform"], rasterized=True)
-    ax2.plot([0, LZ], [0, LZ], color="white", lw=1.5, linestyle="--", label="Ideal")
+    ax2.scatter(d['zu'][:3000], d['zr_u'][:3000], s=2, alpha=0.3, color=PALETTE["uniform"], rasterized=True)
+    center_axes(ax2, LZ/2, LZ/2)
+    ax2.plot([-LZ/2, LZ/2], [-LZ/2, LZ/2], color="white", lw=1.5, linestyle="--", label="Ideal")
     ax2.set(xlabel="True z (cm)", ylabel="Reconstructed z (cm)",
             title="Reco vs True — Uniform")
     ax2.legend(fontsize=8, facecolor=PALETTE["panel"],
@@ -353,9 +353,9 @@ def plot_distributions(d):
 
     # Reco vs True — non-uniform
     ax3 = fig.add_subplot(gs[1, 1])
-    ax3.scatter(d['zn'][:3000], d['zr_n'][:3000],
-                s=2, alpha=0.3, color=PALETTE["nonunif"], rasterized=True)
-    ax3.plot([0, LZ], [0, LZ], color="white", lw=1.5, linestyle="--", label="Ideal")
+    ax3.scatter(d['zn'][:3000], d['zr_n'][:3000], s=2, alpha=0.3, color=PALETTE["nonunif"], rasterized=True)
+    center_axes(ax3, LZ/2, LZ/2)
+    ax3.plot([-LZ/2, LZ/2], [-LZ/2, LZ/2], color="white", lw=1.5, linestyle="--", label="Ideal")
     ax3.set(xlabel="True z (cm)", ylabel="Reconstructed z (cm)",
             title="Reco vs True — Non-uniform")
     ax3.legend(fontsize=8, facecolor=PALETTE["panel"],
@@ -424,36 +424,45 @@ def plot_pspmt(d, mode='nonunif'):
     ax_x = fig.add_subplot(gs[2, 0])
     ax_x.scatter(x_true[:3000], x_reco[:3000],
                  s=2, alpha=0.3, color=PALETTE["green"], rasterized=True)
-    ax_x.plot([0, LX], [0, LX], color="white", lw=1.5, linestyle="--", label="Ideal")
+    center_axes(ax_x, LX/2, LX/2)
+    ax_x.plot([-LX/2, LX/2], [-LX/2, LX/2], color="white", lw=1.5, linestyle="--", label="Ideal")
     ax_x.set(xlabel="True x (cm)", ylabel="Reco x (cm)", title="x reconstruction")
     ax_x.legend(fontsize=8, facecolor=PALETTE["panel"],
                 labelcolor=PALETTE["text"], edgecolor=PALETTE["grid"])
     style_ax(ax_x)
+    ax_x.set_xlim(-LX/2, LX/2)
+    ax_x.set_ylim(-LX/2, LX/2)
 
     # ---- Row 2: y reco vs true ----
     ax_y = fig.add_subplot(gs[2, 1])
     ax_y.scatter(y_true[:3000], y_reco[:3000],
                  s=2, alpha=0.3, color=PALETTE["green"], rasterized=True)
-    ax_y.plot([0, LY], [0, LY], color="white", lw=1.5, linestyle="--", label="Ideal")
+    center_axes(ax_y, LY/2, LY/2)
+    ax_y.plot([-LY/2, LY/2], [-LY/2, LY/2], color="white", lw=1.5, linestyle="--", label="Ideal")
     ax_y.set(xlabel="True y (cm)", ylabel="Reco y (cm)", title="y reconstruction")
     ax_y.legend(fontsize=8, facecolor=PALETTE["panel"],
                 labelcolor=PALETTE["text"], edgecolor=PALETTE["grid"])
     style_ax(ax_y)
+    ax_y.set_xlim(-LY/2, LY/2)
+    ax_y.set_ylim(-LY/2, LY/2)
 
     # ---- Row 2: z reco vs true ----
     ax_z = fig.add_subplot(gs[2, 2])
     ax_z.scatter(z_true[:3000], z_reco[:3000],
                  s=2, alpha=0.3, color=color, rasterized=True)
+    center_axes(ax_z, LZ/2, LZ/2)
     ax_z.plot([0, LZ], [0, LZ], color="white", lw=1.5, linestyle="--", label="Ideal")
     ax_z.set(xlabel="True z (cm)", ylabel="Reco z (cm)", title="z reconstruction")
     ax_z.legend(fontsize=8, facecolor=PALETTE["panel"],
                 labelcolor=PALETTE["text"], edgecolor=PALETTE["grid"])
     style_ax(ax_z)
+    ax_z.set_xlim(-LZ/2, LZ/2)
+    ax_z.set_ylim(-LZ/2, LZ/2)
 
     # ---- Row 2: 2D reco (x,y) hit map ----
     ax_xy = fig.add_subplot(gs[2, 3])
     cmap   = LinearSegmentedColormap.from_list("xy_cmap", ["#0d1117", color])
-    xy_edges = [np.linspace(0, LX, 41), np.linspace(0, LY, 41)]
+    xy_edges = [np.linspace(-LX/2, LX/2, 41), np.linspace(-LY/2, LY/2, 41)]
     H, xe, ye = np.histogram2d(x_reco, y_reco, bins=xy_edges)
     im = ax_xy.pcolormesh(xe, ye, H.T, cmap=cmap, shading="auto")
     cb = fig.colorbar(im, ax=ax_xy, label="Counts")
@@ -461,6 +470,8 @@ def plot_pspmt(d, mode='nonunif'):
     ax_xy.set(xlabel="Reco x (cm)", ylabel="Reco y (cm)",
               title="2D hit map — reco (x, y)")
     ax_xy.set_aspect("equal")
+    ax_xy.set_xlim(-LX/2, LX/2)
+    ax_xy.set_ylim(-LY/2, LY/2)
 
     # Draw quadrant dividers on hit map
     ax_xy.axvline(LX / 2, color="white", lw=0.8, linestyle="--", alpha=0.6)
